@@ -5,7 +5,8 @@ from __future__ import annotations
 import numpy as np
 from scipy.spatial.transform import Rotation as R
 
-from .core import Mapping, _rot
+from . import profiles
+from .core import Mapping, _rot, segment_twist
 from .gltfio import Skeleton, rest_world
 
 
@@ -59,4 +60,35 @@ def report(src: Skeleton, Gs, tgt: Skeleton, Gt, m: Mapping) -> list[str]:
             flag = "  <-- spoczynek różni się skrętem, rozważ --twist" if diff > 20 else ""
             lines.append(f"skręt w stawie {c}.{s}: do {np.abs(tt).max():5.1f}° (źródło {np.abs(ts).max():5.1f}°, "
                          f"różnica {diff:4.1f}°){flag}")
+    # skręt odcinków względem pozy wiązania siatki: bez kości skrętu duży skręt wyżyma rękaw i nogawkę
+    has_tw = {role for role, _ in m.twist_t.values()}
+    for seg in profiles.SEGMENTS:
+        for s in "LR":
+            role = f"{seg}.{s}"
+            pt, ps = _common_parent(tgt, m.roles_t, src, m.roles_s, seg, s)
+            tt = np.degrees(np.abs(segment_twist(tgt, Gt, m.roles_t, role, parent=pt)[0])).max()
+            ts = np.degrees(np.abs(segment_twist(src, Gs, m.roles_s, role, parent=ps)[0])).max()
+            if role in has_tw:
+                note = "  (rozłożony na kości skrętu)"
+            elif tt > TWIST_WARN:
+                note = f"  <-- ponad {TWIST_WARN}° na jednym stawie, siatka może się wyżymać (dodaj kości skrętu)"
+            else:
+                note = ""
+            lines.append(f"skręt odcinka {role}: do {tt:5.1f}° (źródło {ts:5.1f}°){note}")
     return lines
+
+
+TWIST_WARN = 60
+
+
+def _common_parent(tgt, rt, src, rs, seg, side):
+    """Kość odniesienia skrętu górnego odcinka, wspólna dla obu szkieletów: bark, gdy oba go mają,
+    inaczej klatka (ostatni krąg); dla uda biodra. Dolne odcinki — None (nieużywane)."""
+    if seg == "upper_arm":
+        k = f"shoulder.{side}"
+        if k in rt and k in rs:
+            return rt[k], rs[k]
+        return profiles.chains(tgt, rt)["spine"][-1], profiles.chains(src, rs)["spine"][-1]
+    if seg == "thigh":
+        return rt["hips"], rs["hips"]
+    return None, None

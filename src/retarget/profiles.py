@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import re
 
+import numpy as np
+
 from .gltfio import Skeleton
 
 # rola → nazwy bazowe po normalizacji (małe litery, bez przedrostków i strony)
@@ -106,3 +108,36 @@ def chains(sk: Skeleton, r: dict[str, int]) -> dict[str, list[int]]:
         "spine": path_between(sk, r["hips"], r["neck"]),
         "neck": [r["neck"]] + path_between(sk, r["neck"], r["head"]),
     }
+
+
+# odcinek kończyny → staw na jego końcu; „górny” odcinek kręci się od rodzica (bark, biodro),
+# „dolny” od dystalnej kości (nadgarstek, kostka)
+SEGMENTS = {"upper_arm": ("forearm", "upper"), "forearm": ("hand", "lower"),
+            "thigh": ("shin", "upper"), "shin": ("foot", "lower")}
+
+
+def twist_bones(sk: Skeleton, r: dict[str, int]) -> dict[int, tuple[str, float]]:
+    """Kości skrętu: kość → (rola odcinka, np. 'forearm.L', ułamek długości odcinka 0..1).
+
+    Kość skrętu ma w nazwie „twist”, tę samą stronę co odcinek i nazwę zaczynającą się od nazwy kości
+    odcinka (upper_arm_twist2.L, upperarm_twist_01_l, forearm_twist.R)."""
+    from .gltfio import rest_world
+    P = rest_world(sk)[:, :3, 3]
+    mapped = set(r.values())
+    out = {}
+    for seg, (end, _) in SEGMENTS.items():
+        for side in "LR":
+            role = f"{seg}.{side}"
+            if role not in r or f"{end}.{side}" not in r:
+                continue
+            base = split(sk.names[r[role]])[0]
+            a, b = P[r[role]], P[r[f"{end}.{side}"]]
+            for i, n in enumerate(sk.names):
+                nb, ns = split(n)
+                if i in mapped or ns != side or "twist" not in nb or not nb.startswith(base):
+                    continue
+                if not is_ancestor(sk, r[role], i) and not is_ancestor(sk, sk.parents[r[role]], i):
+                    continue
+                u = float(np.clip((P[i] - a).dot(b - a) / (b - a).dot(b - a), 0.0, 1.0))
+                out[i] = (role, u)
+    return out

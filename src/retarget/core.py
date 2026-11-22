@@ -77,6 +77,7 @@ class Mapping:
     legs_s: float
     roles_t: dict[str, int] = field(default_factory=dict)
     roles_s: dict[str, int] = field(default_factory=dict)
+    twist_t: dict[int, tuple[str, float]] = field(default_factory=dict)  # kości skrętu celu
 
 
 def _leg_len(pos, r):
@@ -161,7 +162,8 @@ def build_mapping(src: Skeleton, tgt: Skeleton, map_s=None, map_t=None) -> Mappi
         single(f"foot.{s}", f"toe.{s}")
         single(f"toe.{s}")
     bones.sort(key=lambda b: b.tgt)
-    return Mapping(bones, rt["hips"], rs["hips"], _leg_len(Pt, rt), _leg_len(Ps, rs), rt, rs)
+    return Mapping(bones, rt["hips"], rs["hips"], _leg_len(Pt, rt), _leg_len(Ps, rs), rt, rs,
+                   profiles.twist_bones(tgt, rt))
 
 
 @dataclass
@@ -225,6 +227,8 @@ def retarget(src: Skeleton, Gs: np.ndarray, tgt: Skeleton, m: Mapping, opt: Opti
     for j in range(J):
         p = tgt.parents[j]
         PG = G[:, p] if p >= 0 else np.broadcast_to(tgt.base[j], (Fn, 4, 4))
+        if j in m.twist_t:
+            want[j] = _twist_bone(tgt, Rt0, G, want, m, j)
         if j in want:
             PR = _rot(PG)
             local = np.einsum("fji,fjk->fik", PR, want[j])  # PRᵀ · W
@@ -234,6 +238,66 @@ def retarget(src: Skeleton, Gs: np.ndarray, tgt: Skeleton, m: Mapping, opt: Opti
             T[:, j] = (inv[:, :3, :3] @ hips_pos[:, :, None])[:, :, 0] + inv[:, :3, 3]
         G[:, j] = PG @ compose(T[:, j], Q[:, j], S[:, j])
     return T, Q, S
+
+
+def _swing_twist_angle(D: np.ndarray, axis: np.ndarray) -> np.ndarray:
+    """Kąt skrętu obrotów D [F,3,3] wokół osi axis [F,3] (radiany), ciągły między klatkami.
+
+    Sprowadzony do ±180° i rozwinięty w czasie (np.unwrap), więc skręt bliski 180° nie przeskakuje."""
+    q = R.from_matrix(D).as_quat()
+    q[q[:, 3] < 0] *= -1
+    ang = 2 * np.arctan2(np.sum(q[:, :3] * axis, axis=1), q[:, 3])
+    return np.unwrap(ang)
+
+
+def _swing(a: np.ndarray, b: np.ndarray) -> np.ndarray:
+    """Najkrótszy obrót [F,3,3] przenoszący kierunki a [F,3] na b [F,3]."""
+    a, b = _unit(a), _unit(b)
+    c = np.cross(a, b)
+    s = np.linalg.norm(c, axis=1)
+    ang = np.arctan2(s, np.sum(a * b, axis=1))
+    k = np.where(s[:, None] > 1e-9, c / np.maximum(s, 1e-12)[:, None], 0.0)
+    return R.from_rotvec(k * ang[:, None]).as_matrix()
+
+
+def segment_twist(sk: Skeleton, G: np.ndarray, r: dict[str, int], role: str,
+                  W: dict[int, np.ndarray] | None = None, parent: int | None = None):
+    """Skręt odcinka kończyny w klatkach (radiany, ciągły) i dane do kości skrętu.
+
+    Górny odcinek (ramię, udo): skręt kości względem rodzica (od pozy spoczynkowej). Dolny
+    (przedramię, goleń): skręt kości dystalnej (dłoń, stopa) wokół osi odcinka. W — obroty świata
+    już ustalone (nadpisują G). Zwraca (tau, axis[F,3], P[F,3,3]) — P to układ odcinka bez skrętu."""
+    W = W or {}
+    rot = lambda k: W[k] if k in W else _rot(G[:, k])
+    R0 = _rot(rest_world(sk))
+    P0w = rest_world(sk)[:, :3, 3]
+    seg, side = role.split(".")
+    end, kind = profiles.SEGMENTS[seg]
+    i, e = r[role], r[f"{end}.{side}"]
+    Wi = rot(i)
+    axis_l = R0[i].T @ _unit(P0w[e] - P0w[i])
+    axis = Wi @ axis_l
+    if kind == "upper":
+        p = sk.parents[i] if parent is None else parent
+        P0 = rot(p) @ (R0[p].T @ R0[i]) if p >= 0 else np.broadcast_to(R0[i], Wi.shape)
+        P = _swing(P0 @ axis_l, axis) @ P0
+        tau = _swing_twist_angle(Wi @ np.swapaxes(P, 1, 2), axis)
+    else:
+        as_i = rot(e) @ (R0[e].T @ R0[i])  # dłoń przeliczona na układ przedramienia
+        P = Wi
+        tau = _swing_twist_angle(_swing(as_i @ axis_l, axis) @ as_i @ np.swapaxes(Wi, 1, 2), axis)
+    return tau, axis, P
+
+
+def _twist_bone(tgt, Rt0, G, want, m, j):
+    """Obrót w świecie kości skrętu: skręt odcinka rozłożony liniowo wzdłuż jego długości.
+
+    Górny odcinek: przy barku bez skrętu względem rodzica, przy łokciu pełny skręt kości.
+    Dolny: przy łokciu jak kość, przy nadgarstku ze skrętem dłoni."""
+    role, u = m.twist_t[j]
+    tau, axis, P = segment_twist(tgt, G, m.roles_t, role, want)
+    i = m.roles_t[role]
+    return R.from_rotvec(axis * (u * tau)[:, None]).as_matrix() @ P @ (Rt0[i].T @ Rt0[j])
 
 
 def _ref_axis(role: str, d: np.ndarray, C: np.ndarray) -> np.ndarray:
