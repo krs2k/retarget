@@ -38,6 +38,15 @@ def main(argv=None):
     ap.add_argument("--map-source", help="JSON {rola: kość} — ręczne role źródła")
     ap.add_argument("--map-target", help="JSON {rola: kość} — ręczne role celu")
     ap.add_argument("--twist", action="append", default=[], help="rola=stopnie, dodatkowy skręt kości (np. hand.L=20)")
+    ap.add_argument("--twist-frac", action="append", default=[],
+                    help="kość_skrętu=ułamek skrętu odcinka (np. upper_arm_twist=0.333), gdy udział kości "
+                         "wynika z wag siatki, a nie z jej położenia")
+    ap.add_argument("--bone", action="append", default=[],
+                    help="kość_celu=kość_źródła — dodatkowa kość spoza ról (palce: fingers.L=middle_02_l)")
+    ap.add_argument("--shoulder-share", type=float, default=0.5,
+                    help="bark pomocniczy (obok ramienia, nie nad nim): część wychylenia ramienia")
+    ap.add_argument("--hinge", action="store_true",
+                    help="łokieć jako zawias: skręt z łokcia przechodzi na ramię i przedramię (kości skrętu)")
     ap.add_argument("--keep", action="store_true", help="nie usuwaj starych animacji celu o innych nazwach")
     ap.add_argument("--list", action="store_true", help="tylko wypisz animacje i rozpoznane role")
     ap.add_argument("-q", "--quiet", action="store_true", help="bez raportu jakości")
@@ -47,18 +56,23 @@ def main(argv=None):
     src, tgt = src_f.skeleton(), tgt_f.skeleton()
     ms = json.load(open(a.map_source)) if a.map_source else None
     mt = json.load(open(a.map_target)) if a.map_target else None
-    m = build_mapping(src, tgt, ms, mt)
+    tf = {k: float(v) for k, v in (t.split("=") for t in a.twist_frac)}
+    m = build_mapping(src, tgt, ms, mt, tf, [tuple(b.split("=")) for b in a.bone])
     if a.list:
         print("animacje źródła:", ", ".join(src_f.animation_names()))
         for b in m.bones:
             sb = src.names[b.src_a] + (f" ~{b.w:.2f}~ {src.names[b.src_b]}" if b.w else "")
             print(f"  {b.role:14s} {tgt.names[b.tgt]:16s} <- {sb}")
+        for j, (role, u) in sorted(m.twist_t.items()):
+            print(f"  skręt          {tgt.names[j]:16s} {role}, {u:.2f} skrętu odcinka")
+        for j, s in sorted(m.helper_t.items()):
+            print(f"  bark pomocniczy {tgt.names[j]:15s} {a.shoulder_share:.2f} wychylenia upper_arm.{s}")
         print(f"nogi: cel {m.legs_t:.3f}, źródło {m.legs_s:.3f}")
         return 0
     if not a.out:
         ap.error("podaj -o")
     twist = {k: float(v) for k, v in (t.split("=") for t in a.twist)}
-    opt = Options(face=a.face, root_motion=a.root_motion, twist=twist)
+    opt = Options(face=a.face, root_motion=a.root_motion, twist=twist, shoulder_share=a.shoulder_share, hinge=a.hinge)
     specs = [_spec(s) for s in a.anim] or [(n, n, None) for n in src_f.animation_names()]
     out = []
     for name, new, rng in specs:
@@ -69,7 +83,7 @@ def main(argv=None):
         out.append((new, ts - ts[0], tgt, Tt, Qt, St))
         print(f"{new:20s} <- {name:24s} {ts[-1] - ts[0]:.2f} s, {len(ts)} klatek")
         if not a.quiet:
-            for line in report(src, Gs, tgt, fk(tgt, Tt, Qt, St), m):
+            for line in report(src, Gs, tgt, fk(tgt, Tt, Qt, St), m, hinge=a.hinge):
                 print("    " + line)
     if not a.keep:
         names = {o[0] for o in out}

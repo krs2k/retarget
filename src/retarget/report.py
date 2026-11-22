@@ -37,7 +37,7 @@ def _joint_twist(G, G0, p, c, tip):
     return 2 * np.degrees(np.arctan2(q[:, :3] @ axis, q[:, 3]))
 
 
-def report(src: Skeleton, Gs, tgt: Skeleton, Gt, m: Mapping) -> list[str]:
+def report(src: Skeleton, Gs, tgt: Skeleton, Gt, m: Mapping, hinge: bool = False) -> list[str]:
     lines = []
     fs = _feet(Gs, m.roles_s, m.legs_s)
     ft = _feet(Gt, m.roles_t, m.legs_t)
@@ -58,6 +58,11 @@ def report(src: Skeleton, Gs, tgt: Skeleton, Gt, m: Mapping) -> list[str]:
             ts = _joint_twist(Gs, rs, *r_s)
             diff = np.abs(tt - ts).max()
             flag = "  <-- spoczynek różni się skrętem, rozważ --twist" if diff > 20 else ""
+            if c == "forearm":
+                if hinge:
+                    flag = "  (zawias: skręt oddany ramieniu i przedramieniu)"
+                elif np.abs(tt).max() > TWIST_WARN:
+                    flag = f"  <-- ponad {TWIST_WARN}° w samym łokciu, rękaw może się wyżymać (--hinge)"
             lines.append(f"skręt w stawie {c}.{s}: do {np.abs(tt).max():5.1f}° (źródło {np.abs(ts).max():5.1f}°, "
                          f"różnica {diff:4.1f}°){flag}")
     # skręt odcinków względem pozy wiązania siatki: bez kości skrętu duży skręt wyżyma rękaw i nogawkę
@@ -86,7 +91,7 @@ def _common_parent(tgt, rt, src, rs, seg, side):
     inaczej klatka (ostatni krąg); dla uda biodra. Dolne odcinki — None (nieużywane)."""
     if seg == "upper_arm":
         k = f"shoulder.{side}"
-        if k in rt and k in rs:
+        if k in rt and k in rs and profiles.is_ancestor(tgt, rt[k], rt[f"upper_arm.{side}"]):
             return rt[k], rs[k]
         return profiles.chains(tgt, rt)["spine"][-1], profiles.chains(src, rs)["spine"][-1]
     if seg == "thigh":

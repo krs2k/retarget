@@ -78,6 +78,7 @@ class Mapping:
     roles_t: dict[str, int] = field(default_factory=dict)
     roles_s: dict[str, int] = field(default_factory=dict)
     twist_t: dict[int, tuple[str, float]] = field(default_factory=dict)  # kości skrętu celu
+    helper_t: dict[int, str] = field(default_factory=dict)  # barki pomocnicze celu (obok ramienia) → strona
 
 
 def _leg_len(pos, r):
@@ -102,7 +103,10 @@ def _point_on(pos, idx, end, u):
     return pts[k] * (1 - f) + pts[k + 1] * f
 
 
-def build_mapping(src: Skeleton, tgt: Skeleton, map_s=None, map_t=None) -> Mapping:
+def build_mapping(src: Skeleton, tgt: Skeleton, map_s=None, map_t=None, twist_frac=None, extra=None) -> Mapping:
+    """twist_frac: {kość skrętu (pełna nazwa albo bez strony): ułamek skrętu} — gdy o udziale kości
+    decydują wagi siatki, a nie jej położenie. extra: [(kość celu, kość źródła)] — kości spoza ról
+    (palce, rekwizyty) przenoszone tym samym wzorem."""
     rs, rt = profiles.roles(src, map_s), profiles.roles(tgt, map_t)
     cs, ct = profiles.chains(src, rs), profiles.chains(tgt, rt)
     Ps, Pt = rest_world(src)[:, :3, 3], rest_world(tgt)[:, :3, 3]
@@ -152,8 +156,13 @@ def build_mapping(src: Skeleton, tgt: Skeleton, map_s=None, map_t=None) -> Mappi
             b.tip_s = _point_on(Ps, sch, end_s, u1)
             bones.append(b)
     single("head")
+    helper = {}
     for s in "LR":
-        single(f"shoulder.{s}", f"upper_arm.{s}")
+        sh, ua = rt.get(f"shoulder.{s}"), rt[f"upper_arm.{s}"]
+        if sh is not None and not profiles.is_ancestor(tgt, sh, ua):
+            helper[sh] = s  # bark obok ramienia (kość pomocnicza skóry), nie obojczyk w łańcuchu
+        else:
+            single(f"shoulder.{s}", f"upper_arm.{s}")
         single(f"upper_arm.{s}", f"forearm.{s}")
         single(f"forearm.{s}", f"hand.{s}")
         single(f"hand.{s}", f"hand_tip.{s}")
@@ -161,9 +170,33 @@ def build_mapping(src: Skeleton, tgt: Skeleton, map_s=None, map_t=None) -> Mappi
         single(f"shin.{s}", f"foot.{s}")
         single(f"foot.{s}", f"toe.{s}")
         single(f"toe.{s}")
+    used = {b.tgt for b in bones} | set(helper)
+    for tn, sn in extra or []:
+        for sk_, n in ((tgt, tn), (src, sn)):
+            if n not in sk_.index:
+                raise KeyError(f"kość {n!r} nie istnieje; są: {', '.join(sk_.names)}")
+        if tgt.index[tn] in used:
+            raise KeyError(f"kość {tn!r} ma już źródło z ról")
+        b = Bone(tgt.index[tn], src.index[sn], src.index[sn], 0.0, role=f"+{tn}")
+        # kierunek: do pierwszego dziecka, gdy obie kości je mają; inaczej oś Y kości
+        ct_, cs_ = _child(tgt, b.tgt), _child(src, b.src_a)
+        if ct_ is not None and cs_ is not None:
+            b.tip_t, b.tip_s = Pt[ct_], Ps[cs_]
+        bones.append(b)
     bones.sort(key=lambda b: b.tgt)
-    return Mapping(bones, rt["hips"], rs["hips"], _leg_len(Pt, rt), _leg_len(Ps, rs), rt, rs,
-                   profiles.twist_bones(tgt, rt))
+    tw = profiles.twist_bones(tgt, rt)
+    for name, u in (twist_frac or {}).items():
+        hit = [i for i in tw if tgt.names[i] == name or profiles.split(tgt.names[i])[0] == name.lower()]
+        if not hit:
+            raise KeyError(f"{name!r} nie jest kością skrętu; są: {', '.join(tgt.names[i] for i in tw)}")
+        for i in hit:
+            tw[i] = (tw[i][0], float(u))
+    return Mapping(bones, rt["hips"], rs["hips"], _leg_len(Pt, rt), _leg_len(Ps, rs), rt, rs, tw, helper)
+
+
+def _child(sk, i):
+    ch = [k for k in range(len(sk)) if sk.parents[k] == i]
+    return ch[0] if ch else None
 
 
 @dataclass
@@ -171,6 +204,8 @@ class Options:
     face: str = "rest"  # rest: przód źródła z pozy spoczynkowej; first: z pierwszej klatki animacji
     root_motion: str = "keep"  # keep | xz (bez ruchu w poziomie) | none (biodra w miejscu, tylko obroty)
     twist: dict[str, float] = field(default_factory=dict)  # rola → dodatkowy skręt w stopniach
+    shoulder_share: float = 0.5  # bark pomocniczy: jaka część wychylenia ramienia
+    hinge: bool = False  # łokieć jako zawias: skręt z łokcia idzie na ramię i przedramię
 
 
 def retarget(src: Skeleton, Gs: np.ndarray, tgt: Skeleton, m: Mapping, opt: Options | None = None):
@@ -206,6 +241,10 @@ def retarget(src: Skeleton, Gs: np.ndarray, tgt: Skeleton, m: Mapping, opt: Opti
             A = R.from_rotvec(ds * np.radians(opt.twist[b.role])).as_matrix() @ A
         want[b.tgt] = Fm @ rs @ rs0.T @ Fm.T @ A @ Rt0[b.tgt]
 
+    if opt.hinge:
+        for side in "LR":
+            _hinge_elbow(Rt0, Pt0, Ct, want, m.roles_t, side)
+
     # biodra w świecie
     k = m.legs_t / m.legs_s
     Ph = Gs[:, m.hips_s, :3, 3]
@@ -229,6 +268,8 @@ def retarget(src: Skeleton, Gs: np.ndarray, tgt: Skeleton, m: Mapping, opt: Opti
         PG = G[:, p] if p >= 0 else np.broadcast_to(tgt.base[j], (Fn, 4, 4))
         if j in m.twist_t:
             want[j] = _twist_bone(tgt, Rt0, G, want, m, j)
+        if j in m.helper_t:
+            want[j] = _helper_shoulder(tgt, Rt0, Pt0, _rot(PG), want, m, j, opt.shoulder_share)
         if j in want:
             PR = _rot(PG)
             local = np.einsum("fji,fjk->fik", PR, want[j])  # PRᵀ · W
@@ -298,6 +339,50 @@ def _twist_bone(tgt, Rt0, G, want, m, j):
     tau, axis, P = segment_twist(tgt, G, m.roles_t, role, want)
     i = m.roles_t[role]
     return R.from_rotvec(axis * (u * tau)[:, None]).as_matrix() @ P @ (Rt0[i].T @ Rt0[j])
+
+
+HINGE_BEND = (np.radians(5), np.radians(25))  # zgięcie łokcia: od kiedy i od kiedy w pełni działa zawias
+
+
+def _hinge_elbow(Rt0, Pt0, Ct, want, r, side):
+    """Łokieć jako zawias. Nagrania (UAL) trzymają bywa ponad 100° skrętu w samym łokciu; siatka wyżyma
+    się tam jak ścierka. Kierunki ramienia i przedramienia oraz obrót dłoni zostają, zmienia się tylko
+    skręt obu kości wokół własnych osi: oś zgięcia każdej (w spoczynku: kierunek kości × przód postaci,
+    czyli łokieć zgina się do przodu) staje prostopadle do ramienia i przedramienia. Skręt trafia tam,
+    gdzie rozkładają go kości skrętu: między klatkę a ramię i między przedramię a dłoń. Przy prawie
+    prostej ręce oś zgięcia jest nieokreślona — poprawka wygasa (HINGE_BEND)."""
+    ua, fa, ha = r[f"upper_arm.{side}"], r[f"forearm.{side}"], r[f"hand.{side}"]
+    fwd, up = Ct[:, 2], Ct[:, 1]
+    du, df = _unit(Pt0[fa] - Pt0[ua]), _unit(Pt0[ha] - Pt0[fa])
+    ref = up if abs(du.dot(fwd)) > 0.9 else fwd
+    k0 = np.cross(du, ref)
+    u = want[ua] @ (Rt0[ua].T @ du)
+    f = want[fa] @ (Rt0[fa].T @ df)
+    c = np.cross(u, f)
+    sn = np.linalg.norm(c, axis=1)
+    bend = np.arctan2(sn, np.sum(u * f, axis=1))
+    w = np.clip((bend - HINGE_BEND[0]) / (HINGE_BEND[1] - HINGE_BEND[0]), 0.0, 1.0)
+    w = w * w * (3 - 2 * w)
+    h = c / np.maximum(sn, 1e-9)[:, None]
+    for j, d0, d in ((ua, du, u), (fa, df, f)):
+        kj = want[j] @ (Rt0[j].T @ _unit(k0 - d0 * k0.dot(d0)))
+        hp = _unit(h - d * np.sum(h * d, axis=1)[:, None] + 1e-12)
+        ang = np.arctan2(np.sum(np.cross(kj, hp) * d, axis=1), np.sum(kj * hp, axis=1))
+        want[j] = R.from_rotvec(d * (w * ang)[:, None]).as_matrix() @ want[j]
+
+
+def _helper_shoulder(tgt, Rt0, Pt0, PR, want, m, j, share):
+    """Bark pomocniczy (rodzeństwo ramienia): niesiony przez rodzica i wychylony o część wychylenia
+    ramienia z pozy spoczynkowej — sam kierunek, bez skrętu wokół osi ramienia."""
+    s = m.helper_t[j]
+    ua, fa = m.roles_t[f"upper_arm.{s}"], m.roles_t[f"forearm.{s}"]
+    p = tgt.parents[j]
+    carried = PR @ Rt0[p].T if p >= 0 else np.broadcast_to(np.eye(3), PR.shape)
+    d0 = _unit(Pt0[fa] - Pt0[ua])
+    rest_dir = carried @ d0
+    arm_dir = want[ua] @ (Rt0[ua].T @ d0)
+    sw = R.from_matrix(_swing(rest_dir, arm_dir)).as_rotvec() * share
+    return R.from_rotvec(sw).as_matrix() @ carried @ Rt0[j]
 
 
 def _ref_axis(role: str, d: np.ndarray, C: np.ndarray) -> np.ndarray:
