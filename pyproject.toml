@@ -1,0 +1,21 @@
+[project]
+name = "retarget"
+version = "0.1.0"
+description = "Przenoszenie animacji między szkieletami humanoidów w plikach GLB"
+authors = [
+    { name = "krs", email = "k.kamasa@gmail.com" }
+]
+requires-python = ">=3.12"
+dependencies = [
+    "numpy>=2.5.5",
+    "pygltflib>=1.16.5",
+    "pytest>=9.2.0",
+    "scipy>=1.18.1",
+]
+
+[project.scripts]
+retarget = "retarget:main"
+
+[build-system]
+requires = ["uv_build>=0.12.23,<0.13.0"]
+build-backend = "uv_build"
